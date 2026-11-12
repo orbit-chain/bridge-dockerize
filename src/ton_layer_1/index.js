@@ -602,6 +602,7 @@ class TONLayer1Validator {
                 continue;
             }
             if(!obj.data) obj.data = "0x";
+            obj.eqCnt = 1;
             res.push(obj);
         }
         if(res.length === 0){
@@ -616,6 +617,18 @@ class TONLayer1Validator {
                     && res[i].fromAddr === res[j].fromAddr
                     && res[i].amount === res[j].amount
                     && res[i].outMsgs.length === res[j].outMsgs.length
+                    && res[i].tag === res[j].tag
+                    && String(res[i].lt) === String(res[j].lt)
+                if (!isEq) {
+                    continue;
+                }
+
+                if (res[i].opCode === "0x00000000") {
+                    const vi = res[i].vaultInfo || {};
+                    const vj = res[j].vaultInfo || {};
+                    isEq = String(vi.required) === String(vj.required)
+                        && JSON.stringify(vi.pubkeys) === JSON.stringify(vj.pubkeys)
+                }
                 if (!isEq) {
                     continue;
                 }

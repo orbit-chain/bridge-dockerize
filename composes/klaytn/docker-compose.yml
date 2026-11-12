@@ -5,12 +5,11 @@ services:
       file: ../docker-compose.common.yml
       service: app
     ports:
-      - 17130:8984
+      - "127.0.0.1:17130:8984"
     networks:
       - br-klaytnvalidator
-    build:
-      args:
-        ENV_FILE: composes/klaytn/.env
+    volumes:
+      - ./.env:/.env:ro
     environment:
       PROFILE: prod
       CHAIN: klaytn

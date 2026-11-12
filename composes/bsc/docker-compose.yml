@@ -5,12 +5,11 @@ services:
       file: ../docker-compose.common.yml
       service: app
     ports:
-      - 18985:8984
+      - "127.0.0.1:18985:8984"
     networks:
       - br-bscvalidator
-    build:
-      args:
-        ENV_FILE: composes/bsc/.env
+    volumes:
+      - ./.env:/.env:ro
     environment:
       PROFILE: prod
       CHAIN: bsc

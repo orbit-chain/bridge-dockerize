@@ -5,12 +5,11 @@ services:
       file: ../docker-compose.common.yml
       service: app
     ports:
-      - 17152:8984
+      - "127.0.0.1:17152:8984"
     networks:
       - br-polygonvalidator
-    build:
-      args:
-        ENV_FILE: composes/polygon/.env
+    volumes:
+      - ./.env:/.env:ro
     environment:
       PROFILE: prod
       CHAIN: matic

@@ -5,12 +5,11 @@ services:
       file: ../docker-compose.common.yml
       service: app
     ports:
-      - 17143:8984
+      - "127.0.0.1:17143:8984"
     networks:
       - br-stacksvalidator
-    build:
-      args:
-        ENV_FILE: composes/stacks/.env
+    volumes:
+      - ./.env:/.env:ro
     environment:
       PROFILE: prod
       CHAIN: stacks

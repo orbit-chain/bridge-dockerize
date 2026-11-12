@@ -5,12 +5,11 @@ services:
       file: ../docker-compose.common.yml
       service: app
     ports:
-      - 17195:8984
+      - "127.0.0.1:17195:8984"
     networks:
       - br-wemixvalidator
-    build:
-      args:
-        ENV_FILE: composes/wemix/.env
+    volumes:
+      - ./.env:/.env:ro
     environment:
       PROFILE: prod
       CHAIN: wemix

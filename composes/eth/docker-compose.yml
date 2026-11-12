@@ -5,12 +5,11 @@ services:
       file: ../docker-compose.common.yml
       service: app
     ports:
-      - 18987:8984
+      - "127.0.0.1:18987:8984"
     networks:
       - br-ethvalidator
-    build:
-      args:
-        ENV_FILE: composes/eth/.env
+    volumes:
+      - ./.env:/.env:ro
     environment:
       PROFILE: prod
       CHAIN: eth

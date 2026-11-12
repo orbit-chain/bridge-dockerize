@@ -5,12 +5,11 @@ services:
       file: ../docker-compose.common.yml
       service: app
     ports:
-      - 18991:8984
+      - "127.0.0.1:18991:8984"
     networks:
       - br-iconvalidator
-    build:
-      args:
-        ENV_FILE: composes/icon/.env
+    volumes:
+      - ./.env:/.env:ro
     environment:
       PROFILE: prod
       CHAIN: icon

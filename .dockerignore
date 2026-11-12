@@ -12,3 +12,6 @@
 
 # etc
 **/docs
+
+# env
+**/.env

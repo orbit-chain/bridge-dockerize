@@ -362,6 +362,7 @@ class TONValidator {
             fromAddr,
             toChain,
             lt,
+            eqCnt: 1,
         }
     }
 
@@ -392,6 +393,7 @@ class TONValidator {
                     && res[i].token === res[j].token
                     && res[i].decimal === res[j].decimal
                     && res[i].depositId === res[j].depositId
+                    && String(res[i].lt) === String(res[j].lt)
                 ) {
                     res[i].eqCnt = res[i].eqCnt + 1;
                     res[j].eqCnt = res[j].eqCnt + 1;

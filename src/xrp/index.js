@@ -658,7 +658,7 @@ class XRPValidator {
             logger.xrp.error(`validateTransactionSuggested validation fail: Small fee. Expected ${minFee}, but ${suggestionFee}`);
             return;
         } else if (maxFee < suggestionFee) {
-            logger.xrp.error(`validateTransactionSuggested validation fail: Too many fee. Maximum is ${expectFee * 1.25}, but ${suggestionFee}`);
+            logger.xrp.error(`validateTransactionSuggested validation fail: Too many fee. Maximum is ${maxFee}, but ${suggestionFee}`);
             return;
         } else if (Number.isNaN(suggestionFee)) {
             logger.xrp.error(`validateTransactionSuggested validation fail: Invalid SuggestionFee ${suggestion.fee}`);
@@ -846,9 +846,29 @@ class XRPValidator {
                 return;
             }
 
+            const swapData = await node.contract.methods.swapData(selection.swapIndex).call().catch(e => { return; });
+            if (!swapData || !swapData.toAddr || swapData.toAddr.length === 0) {
+                logger.xrp.error('validateTransactionSelected error: swapData is invalid.');
+                return;
+            }
+            const swapDataArray = await node.contract.methods.getSwapDataArray(selection.swapIndex).call().catch(e => { return; });
+            if (!swapDataArray || swapDataArray.bytes32s.length === 0) {
+                logger.xrp.error('validateTransactionSelected error: swapDataArray is invalid.');
+                return;
+            }
+            const myXrpAddressHex = await node.multisig.contract.methods.xrpAddresses(validator.address).call().catch(e => { return; });
+            if (!myXrpAddressHex) {
+                logger.xrp.error('validateTransactionSelected error: no xrp address of ' + validator.address);
+                return;
+            }
+
             return {
                 selection,
                 index,
+                swapData,
+                swapDataArray,
+                myXrpAddressHex,
+                ownerCount: validators.length,
             };
         }
 
@@ -862,6 +882,44 @@ class XRPValidator {
         let mySignatureHash = selection.signatureHashs[response.index];
         if (!mySignatureHash || Number(mySignatureHash) === 0) {
             logger.xrp.error('validateTransactionSelected error: Invalid my signature hash. ' + `Validator: ${validator.address} - MySignatureHash: ${mySignatureHash}`);
+            return;
+        }
+
+        let selectionFee = Number(selection.fee);
+        let networkFee = await ripple.getFee() || 0.000012;
+        networkFee = networkFee < 1 ? (networkFee * 10 ** 6) : networkFee;
+        let maxFee = networkFee * (1 + Math.max(quorumCount, Number(response.ownerCount))) * 1.25;
+        maxFee = maxFee < 100000 ? 100000 : maxFee;
+        if (Number.isNaN(selectionFee) || selectionFee <= 0 || selectionFee > maxFee) {
+            logger.xrp.error(`validateTransactionSelected error: invalid fee ${selection.fee}, max ${maxFee}`);
+            return;
+        }
+
+        const selSwapData = response.swapData;
+        const selSwapDataArray = response.swapDataArray;
+        const paymentTx = {
+            TransactionType: 'Payment',
+            Account: xrpWallet,
+            Destination: bridgeUtils.getAddressFromHex(selSwapData.toAddr),
+            Amount: selSwapDataArray.uints[0].toString(),
+            Flags: 2147483648,
+            Fee: selection.fee,
+            Sequence: selection.seq,
+            SigningPubKey: '',
+            Memos: bridgeUtils.getReleaseMemo(selSwapData.fromChain, selSwapDataArray.bytes32s[1])
+        };
+        if (selSwapData.executionData)
+            paymentTx.DestinationTag = parseInt(selSwapData.executionData);
+
+        let expectedSignatureHash;
+        try {
+            expectedSignatureHash = '0x' + bridgeUtils.getSignatureHash(paymentTx, bridgeUtils.getAddressFromHex(response.myXrpAddressHex));
+        } catch (e) {
+            logger.xrp.error(`validateTransactionSelected error: invalid selection ${selectionIndex}`);
+            return;
+        }
+        if (expectedSignatureHash.toLowerCase() !== mySignatureHash.toLowerCase()) {
+            logger.xrp.error(`validateTransactionSelected error: invalid selection ${selectionIndex}`);
             return;
         }
 
