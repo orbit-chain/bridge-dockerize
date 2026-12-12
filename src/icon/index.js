@@ -6,6 +6,7 @@ const Britto = require(ROOT + '/lib/britto');
 const txSender = require(ROOT + '/lib/txsender');
 const api = require(ROOT + '/lib/api');
 const packer = require('./utils/packer');
+const { isHexBytes, isSwapDataAllowed, getChainInstance, isChainClosed } = require(ROOT + '/lib/validation');
 
 const icon = require('./utils/icon.api');
 const BridgeUtils = require(ROOT + '/lib/bridgeutils');
@@ -80,6 +81,7 @@ class ICONValidator {
     }
 
     intervalSet(obj) {
+        global.monitor.touch(obj);
         if (obj.interval) return;
         obj.interval = setInterval(obj.handler.bind(this), obj.timeout);
     }
@@ -119,6 +121,7 @@ class ICONValidator {
             logger.icon.info(`LockRelay list ${info.length === 0 ? 'is empty.' : 'length: ' + info.length.toString()}`);
     
             for (let result of info) {
+                global.monitor.touch(this.intervals.getLockRelay);
                 if (this.govInfo.chain.replace("_LAYER_1", "") === result.toChain) result.toChain = this.govInfo.chain;
     
                 let data = {
@@ -248,7 +251,7 @@ class ICONValidator {
             data: executionData
         }
 
-        const toInstance = instances[params.toChain.toLowerCase()];
+        const toInstance = getChainInstance(params.toChain);
         if(!toInstance) {
             logger.icon.error(`${params.toChain} instance is not exist`);
             return;
@@ -257,6 +260,8 @@ class ICONValidator {
     }
 
     async validateSwap(_, params){
+        if(isChainClosed(params)) return;
+
         const validator = {address: this.account.address, pk: this.account.pk};
 
         const chainName = this.chainName;
@@ -271,6 +276,11 @@ class ICONValidator {
 
         if(!this.isValidAddress(params.toAddr)){
             logger.icon.error(`Invalid Address. ${params.toAddr}`);
+            return;
+        }
+
+        if(!isSwapDataAllowed(params.data)){
+            logger.icon.error(`Invalid data. ${params.data}`);
             return;
         }
 
@@ -340,12 +350,13 @@ class ICONValidator {
 
     isValidAddress(toAddr){
         const govInfo = this.govInfo;
+        if(typeof toAddr !== "string") return false;
 
         if(govInfo.chain === "ICON" && toAddr.toLowerCase() === govInfo.bytes.toLowerCase()){
             return false;
         }
 
-        return (toAddr.slice(0,4) === '0x00' || toAddr.slice(0,4) === '0x01') && toAddr.length == 44;
+        return isHexBytes(toAddr, 21) && (toAddr.slice(0,4) === '0x00' || toAddr.slice(0,4) === '0x01');
     }
 
     async getTransaction(transactionId, _){

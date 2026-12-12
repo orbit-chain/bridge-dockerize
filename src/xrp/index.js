@@ -4,6 +4,7 @@ const config = require(ROOT + '/config');
 
 const Britto = require(ROOT + '/lib/britto');
 const api = require(ROOT + '/lib/api');
+const relay = require(ROOT + '/lib/relay');
 const RPCAggregator = require(ROOT + '/lib/rpcAggregator');
 
 const packer = require('./utils/packer');
@@ -12,6 +13,9 @@ const BridgeUtils = require('./utils/xrp.bridgeutils');
 const bridgeUtils = new BridgeUtils();
 
 const rippleAddr = require('ripple-address-codec');
+const { isHexBytes, normalizeHash32, getChainInstance, isChainClosed } = require(ROOT + '/lib/validation');
+
+const MIN_DEPOSIT_DROPS = 10000n;
 
 class XRPValidator {
     static makeSigs(validator, signature) {
@@ -129,7 +133,7 @@ class XRPValidator {
         this.intervals = {
             getLockRelay: {
                 handler: this.getLockRelay.bind(this),
-                timeout: 1000 * 10,
+                timeout: 1000 * 30,
                 interval: null,
             },
             getTagRelay: {
@@ -167,6 +171,7 @@ class XRPValidator {
     }
 
     intervalSet(obj) {
+        global.monitor.touch(obj);
         if (obj.interval) return;
         obj.interval = setInterval(obj.handler.bind(this), obj.timeout);
     }
@@ -210,10 +215,7 @@ class XRPValidator {
         this.intervalClear(this.intervals.getLockRelay);
 
         try {
-            let response = await api.orbit.get(`/bridge/relay`, {
-                vault_chain: this.govInfo.chain,
-                origin_chain: this.chainName
-            });
+            let response = await relay.getRelays(this.govInfo.chain, this.chainName);
             if (response.status !== "success") {
                 logger.xrp.error(`lock-relay api error: ${response}`);
                 return;
@@ -228,16 +230,27 @@ class XRPValidator {
             logger.xrp.info(`LockRelay list ${info.length === 0 ? 'is empty.' : 'length: ' + info.length.toString()}`);
 
             for (let result of info) {
+                global.monitor.touch(this.intervals.getLockRelay);
+              try {
+                const originTxhash = normalizeHash32(result && result.origin_thash);
+                if (!originTxhash) {
+                    logger.xrp.error(`Invalid origin_thash: ${result && result.origin_thash}`);
+                    continue;
+                }
+
                 let data = {
                     fromChain: result.origin_chain,
                     fromAddr: result.origin_address,
                     token: bridgeUtils.str2hex(result.token) || "0x0000000000000000000000000000000000000000",
-                    bytes32s: [this.govInfo.id, result.origin_thash],
+                    bytes32s: [this.govInfo.id, originTxhash],
                     uints: [null, 6],
                     data: result.data || "0x",
                 };
 
                 await this.validateRelayedData(data);
+              } catch (e) {
+                logger.xrp.error(`lock-relay item error: ${e && e.message ? e.message : e}`);
+              }
             }
         } catch(e) {
             logger.xrp.error('lock-relay api error: ' + e.message);
@@ -252,8 +265,21 @@ class XRPValidator {
         const govInfo = this.govInfo;
 
         // Get ripple transaction by transaction id
-        const txid = data.bytes32s[1].replace('0x', '').toUpperCase();
-        let transaction = await ripple.getTransaction(txid).catch();
+        const originTxhash = normalizeHash32(data.bytes32s && data.bytes32s[1]);
+        if (!originTxhash) {
+            logger.xrp.error(`validateSwap error: invalid transaction id ${data.bytes32s && data.bytes32s[1]}`);
+            return;
+        }
+        data.bytes32s[1] = originTxhash;
+
+        const txid = originTxhash.slice(2).toUpperCase();
+        let transaction = await ripple.getTransaction(txid).catch(e => {
+            logger.xrp.error(`validateSwap error: getTransaction ${txid}, ${e && e.message ? e.message : e}`);
+        });
+        if (transaction && (!transaction.id || transaction.id.toUpperCase() !== txid)) {
+            logger.xrp.error(`validateSwap error: Ripple node returned another transaction for ${txid}.`);
+            return;
+        }
         if (!transaction || !transaction.outcome || transaction.outcome.result !== 'tesSUCCESS') {
             logger.xrp.error(`validateSwap error: Ripple transaction ${txid} is not applied to ledger or transaction execution failed.`);
             return;
@@ -277,6 +303,15 @@ class XRPValidator {
             return;
         }
 
+        if (transaction.specification.destination.address !== xrpWallet) {
+            logger.xrp.error(`validateSwap error: Transaction ${txid} destination is not the vault.`);
+            return;
+        }
+        if (!transaction.specification.source || transaction.specification.source.address === xrpWallet) {
+            logger.xrp.error(`validateSwap error: Transaction ${txid} has an invalid source.`);
+            return;
+        }
+
         // STEP 2: Check Wallet Balance Changes
         let balanceChanges = transaction.outcome.balanceChanges[xrpWallet];
         if(!balanceChanges){
@@ -290,6 +325,15 @@ class XRPValidator {
                 continue;
 
             amount = amount.dadd(balanceChange.value.dmove(6));
+        }
+
+        if (!/^[1-9][0-9]*$/.test(amount)) {
+            logger.xrp.error(`validateSwap error: invalid deposit amount ${amount}`);
+            return;
+        }
+        if (BigInt(amount) < MIN_DEPOSIT_DROPS) {
+            logger.xrp.info(`validateSwap skip: deposit amount ${amount} is below minimum. ${txid}`);
+            return;
         }
 
         if (parseInt(data.uints[1]) !== 6){
@@ -306,6 +350,10 @@ class XRPValidator {
         }
 
         let destinationTag = transaction.specification.destination.tag;
+        if (!Number.isInteger(destinationTag) || destinationTag <= 0 || destinationTag > 4294967295) {
+            logger.xrp.error(`validateSwap error: Ripple transaction ${txid}, invalid destination tag ${destinationTag}`);
+            return;
+        }
         const vaultInfo = await ripple.getVaultInfos(xrpWallet);
         if (!vaultInfo || !vaultInfo.SignerEntries) {
             logger.xrp.error(`validateSwap error: vault info not found.`);
@@ -418,7 +466,12 @@ class XRPValidator {
             data: res.transfortData,
         }
 
-        const toInstance = instances[params.toChain.toLowerCase()];
+        if (!isHexBytes(params.toAddr) || !isHexBytes(params.data)) {
+            logger.xrp.error(`validateSwap error: invalid address book encoding for tag ${destinationTag}`);
+            return;
+        }
+
+        const toInstance = getChainInstance(params.toChain);
         if(!toInstance) {
             logger.xrp.error(`${params.toChain} instance is not exist`);
             return;
@@ -427,6 +480,8 @@ class XRPValidator {
     }
 
     async validateSwap(_, params){
+        if(isChainClosed(params)) return;
+
         const validator = {address: this.account.address, pk: this.account.pk};
         const chainName = this.chainName;
         const hashMap = this.hashMap;
@@ -508,6 +563,8 @@ class XRPValidator {
     isValidAddress(toAddr) {
         const govInfo = this.govInfo;
 
+        if(!isHexBytes(toAddr)) return false;
+
         try{
             let buf = Buffer.from(toAddr.replace('0x', ''), 'hex');
             toAddr = rippleAddr.codec.codec.encode(buf);
@@ -519,9 +576,9 @@ class XRPValidator {
     }
 
     isValidData(data) {
-        if(!data || data === "0x") return false;
+        if(!data || data === "0x" || !isHexBytes(data)) return false;
 
-        return parseInt(data) <= 4294967295;
+        return data.length <= 10 && parseInt(data) <= 4294967295;
     }
 
     async getStepStatus(node) {
@@ -626,14 +683,14 @@ class XRPValidator {
             return;
         }
 
-        let accountObj = await ripple.getAccountObjects(xrpWallet);
+        let accountObj = await ripple.getVaultInfos(xrpWallet);
         if (!accountObj) {
             logger.xrp.error('validateTransactionSuggested error: Invalid account objects');
             return;
         }
 
         let currentSeq = accountInfo.sequence || 0;
-        let quorumCount = accountObj['account_objects'][0].SignerQuorum || 0;
+        let quorumCount = accountObj.SignerQuorum || 0;
         if (!validators || validators.length < quorumCount) {
             logger.xrp.error('validateTransactionSuggested validation fail: Validators not enough.');
             return;
@@ -815,13 +872,13 @@ class XRPValidator {
         let xrpWallet = this.xrpWallet
 
         // Get ripple account objects
-        let accountObj = await ripple.getAccountObjects(xrpWallet);
+        let accountObj = await ripple.getVaultInfos(xrpWallet);
         if (!accountObj) {
             logger.xrp.error('validateTransactionSelected error: Invalid account objects');
             return;
         }
 
-        let quorumCount = accountObj['account_objects'][0].SignerQuorum || 0;
+        let quorumCount = accountObj.SignerQuorum || 0;
 
         const ctx = { selectionIndex, quorumCount, logger };
         async function getSelectionData(node) {
@@ -1025,6 +1082,8 @@ class XRPValidator {
             logger.xrp.info(`TagRelay list ${info.length === 0 ? 'is empty.' : 'length: ' + info.length.toString()}`);
 
             for (let result of info) {
+                global.monitor.touch(this.intervals.getTagRelay);
+              try {
                 let data = {
                     toChain: result.to_chain,
                     toAddr: result.to_address,
@@ -1042,6 +1101,9 @@ class XRPValidator {
                 }
 
                 await this.validateTagRequest(data);
+              } catch (e) {
+                logger.xrp.error(`tag-relay item error: ${e && e.message ? e.message : e}`);
+              }
             }
         } catch (e) {
             logger.xrp.error(`tag-relay api error: ${e.message}`);
@@ -1065,12 +1127,17 @@ class XRPValidator {
             return;
         }
 
-        if(!instances[toChain.toLowerCase()] || !instances[toChain.toLowerCase()].isValidAddress(toAddress)){
+        const toInstance = getChainInstance(toChain);
+        if(!toInstance || !toInstance.isValidAddress(toAddress)){
             logger.xrp.error(`Invalid toAddress ( ${toChain}, ${toAddress} )`);
             return;
         }
 
         let transfortData = data.data || '0x';
+        if(!isHexBytes(transfortData)){
+            logger.xrp.error(`Invalid data ( ${toChain}, ${transfortData} )`);
+            return;
+        }
 
         const ctx = { logger };
         async function gatherRequestFromNode(node) {

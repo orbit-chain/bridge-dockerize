@@ -4,6 +4,7 @@ const config = require(ROOT + '/config');
 
 const Britto = require(ROOT + '/lib/britto');
 const txSender = require(ROOT + '/lib/txsender');
+const { isChainClosed } = require(ROOT + '/lib/validation');
 const packer = require('./utils/packer');
 const BridgeUtils = require('./utils/stacks.bridgeutils');
 const stacks = new BridgeUtils();
@@ -252,6 +253,8 @@ class STACKSLayer1Validator {
     }
 
     async validateSwap(_, params){
+        if(isChainClosed(params)) return;
+
         const validator = {address: this.account.address, pk: this.account.pk};
 
         const orbitHub = instances.hub.getOrbitHub();

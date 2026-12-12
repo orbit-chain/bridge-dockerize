@@ -16,13 +16,17 @@ module.exports.getSequence = async address => {
 };
 
 module.exports.getVaultInfos = async address => {
-  const obj = await api.getAccountObjects(address).catch(e => {
-    logger.xrp.error('getSequence error: ' + e.message);
+  const obj = await api.getAccountObjects(address, { type: 'signer_list' }).catch(e => {
+    logger.xrp.error('getVaultInfos error: ' + e.message);
   });
-  if (!obj || obj.account_objects.length !== 1) {
+  if (!obj || !Array.isArray(obj.account_objects)) {
     return;
   }
-  return obj.account_objects[0];
+  const signerLists = obj.account_objects.filter(o => o && o.LedgerEntryType === 'SignerList');
+  if (signerLists.length !== 1) {
+    return;
+  }
+  return signerLists[0];
 }
 
 module.exports.getBalance = async address => {

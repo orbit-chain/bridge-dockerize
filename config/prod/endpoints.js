@@ -8,6 +8,7 @@ module.exports = {
         },
         bsc: {
             rpc : ["https://bsc-dataseed.bnbchain.org", "https://bsc-dataseed.nariox.org", "https://bsc-dataseed.defibit.io", "https://bsc.nodereal.io"],
+            chain_id: '0x38',
             confirm: 10
         },
         celo: {
@@ -29,7 +30,8 @@ module.exports = {
                 rpc: "https://node-api.klaytnapi.com/v1/klaytn",
                 chain_id: 8217
             },
-            rpc: ["https://public-en.node.kaia.io", "https://kaia.api.pocket.network", "https://rpc.ankr.com/kaia", "https://klaytn.drpc.org"],
+            rpc: ["https://public-en.node.kaia.io", "https://archive-en.node.kaia.io", "https://kaia.api.pocket.network", "https://alpha-hardworking-orb.kaia-mainnet.quiknode.pro", "https://klaytn.drpc.org"],
+            chain_id: 8217,
             confirm: 10
         },
         silicon: {
@@ -38,13 +40,14 @@ module.exports = {
             confirm: 10
         },
         matic: {
-            rpc : ["https://api.zan.top/polygon-mainnet", "https://rpc-mainnet.matic.quiknode.pro", "https://polygon.drpc.org"],
+            rpc : ["https://polygon-bor-rpc.publicnode.com", "https://rpc-mainnet.matic.quiknode.pro", "https://polygon.drpc.org"],
             chain_id: '0x89',
             confirm: 10
         },
         metadium: {
             rpc: ["https://api.metadium.com/prod"],
             socket: "ws://prd-meta-mainnet-ws.node.ozys.work:8545",
+            chain_id: 11,
             confirm: 10
         },
         ton: {
@@ -61,7 +64,7 @@ module.exports = {
             min_healthy_cnt: 3,
         },
         wemix: {
-            rpc: "https://api.wemix.com",
+            rpc: ["https://api.wemix.com", "https://wemix.drpc.org"],
             socket: "wss://ws.wemix.com",
             chain_id: 1111,
             confirm: 10

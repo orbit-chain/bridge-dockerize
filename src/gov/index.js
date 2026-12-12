@@ -18,6 +18,31 @@ const errmInvalidChain = (chain) => {
 
 const invalidChainList = ["gov", "xrp", "stacks", "stacks_layer_1"];
 
+const errmInvalidInput = (name) => {
+    return {
+        "errm": "Invalid Input",
+        "data": `Error: Invalid ${name}`
+    }
+};
+
+const errmRawSignDisabled = {
+    "errm": "Disabled",
+    "data": "Error: raw hash signing is disabled. Set GOV_RAW_SIGN_ENABLED=true to enable it."
+};
+
+const UINT = /^[0-9]{1,30}$/;
+const MAX_CONFIRM_RANGE = 100;
+
+function getGovInstance(chain, method) {
+    if (typeof chain !== "string") return;
+    chain = chain.toLowerCase();
+    if (invalidChainList.includes(chain)) return;
+    if (!Object.prototype.hasOwnProperty.call(instances, chain)) return;
+    const instance = instances[chain];
+    if (!instance || typeof instance[method] !== "function") return;
+    return instance;
+}
+
 class Governance {
     constructor(){
         if(this.initialized)
@@ -32,7 +57,10 @@ class Governance {
     getAddress(chain) {
         if(!this.initialized) return errmBeforeInitialize;
 
-        return monitor.address[chain.toUpperCase()];
+        chain = String(chain).toUpperCase();
+        if(!Object.prototype.hasOwnProperty.call(monitor.address, chain)) return errmInvalidChain(chain);
+
+        return monitor.address[chain];
     }
 
     async getTransaction(chain, transactionId) {
@@ -40,10 +68,10 @@ class Governance {
 
         logger.gov.info(`GetTransaction: ${chain}, ${transactionId}`);
 
-        chain = chain.toLowerCase();
-        if(invalidChainList.includes(chain) || !instances[chain]) return errmInvalidChain(chain);
+        const instance = getGovInstance(chain, "getTransaction");
+        if(!instance) return errmInvalidChain(chain);
+        if(!UINT.test(transactionId)) return errmInvalidInput("transactionId");
 
-        const instance = instances[chain];
         const res = await instance.getTransaction(transactionId, abiDecoder);
         return res;
     }
@@ -51,12 +79,14 @@ class Governance {
     async confirmTransaction(chain, transactionId, gasPrice, chainId) {
         if(!this.initialized) return errmBeforeInitialize;
         
-        chain = chain.toLowerCase();
-        if(invalidChainList.includes(chain) || !instances[chain]) return errmInvalidChain(chain);
+        const instance = getGovInstance(chain, "confirmTransaction");
+        if(!instance) return errmInvalidChain(chain);
+        if(!UINT.test(transactionId)) return errmInvalidInput("transactionId");
+        if(!UINT.test(gasPrice)) return errmInvalidInput("gasPrice");
+        if(!UINT.test(chainId)) return errmInvalidInput("chainId");
 
         logger.gov.info(`ConfirmTransaction: ${chain}, ${transactionId}, ${gasPrice}, ${chainId}`);
 
-        const instance = instances[chain];
         const res = await instance.confirmTransaction(transactionId, gasPrice, chainId);
         return res;
     }
@@ -66,10 +96,13 @@ class Governance {
 
         logger.gov.info(`ConfirmTransactionRange: ${chain}, ${start}, ${end}, ${gasPrice}, ${chainId}`);
 
-        chain = chain.toLowerCase();
-        if(invalidChainList.includes(chain) || !instances[chain]) return errmInvalidChain(chain);
-
-        const instance = instances[chain];
+        const instance = getGovInstance(chain, "confirmTransaction");
+        if(!instance) return errmInvalidChain(chain);
+        if(!UINT.test(start)) return errmInvalidInput("start");
+        if(!UINT.test(end)) return errmInvalidInput("end");
+        if(!UINT.test(gasPrice)) return errmInvalidInput("gasPrice");
+        if(!UINT.test(chainId)) return errmInvalidInput("chainId");
+        if(parseInt(end) < parseInt(start) || parseInt(end) - parseInt(start) >= MAX_CONFIRM_RANGE) return errmInvalidInput(`range (max ${MAX_CONFIRM_RANGE})`);
 
         let res = [];
         for(let i = parseInt(start); i <= parseInt(end); i++){
@@ -86,9 +119,14 @@ class Governance {
     async validateSigHash(sigHash) {
         if(!this.initialized) return errmBeforeInitialize;
 
+        if(process.env.GOV_RAW_SIGN_ENABLED !== "true") {
+            logger.gov.warn(`ValidateSigHash rejected (disabled): ${sigHash}`);
+            return errmRawSignDisabled;
+        }
+
         logger.gov.info(`ValidateSigHash: ${sigHash}`)
 
-        if(sigHash.length !== 66) return "Invalid Input Hash";
+        if(typeof sigHash !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(sigHash)) return "Invalid Input Hash";
         let signature = Britto.signMessage(sigHash, process.env.VALIDATOR_PK);
 
         return {

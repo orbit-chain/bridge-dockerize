@@ -4,8 +4,9 @@ const config = require(ROOT + '/config');
 const Britto = require(ROOT + '/lib/britto');
 const RPCAggregator = require(ROOT + '/lib/rpcAggregator');
 const api = require(ROOT + '/lib/api');
-const res = require('express/lib/response');
+const relay = require(ROOT + '/lib/relay');
 const packer = require('./utils/packer');
+const { isHexBytes, normalizeHash32, isDecimalString, isSwapDataAllowed, getChainInstance, isChainClosed } = require(ROOT + '/lib/validation');
 
 const BridgeUtils = require(ROOT + '/lib/bridgeutils');
 const bridgeUtils = new BridgeUtils();
@@ -13,6 +14,8 @@ const bridgeUtils = new BridgeUtils();
 const Web3 = require('web3');
 
 const FIX_GAS = 99999999;
+const MAX_GAS_PRICE_MULTIPLIER = 5;
+const MAX_GAS_PRICE_ZERO_FEE_CHAIN = 1000 * 10 ** 9;
 
 class EVMValidator {
     static makeSigs(validator, signature) {
@@ -55,7 +58,7 @@ class EVMValidator {
         this.intervals = {
             getLockRelay: {
                 handler: this.getLockRelay.bind(this),
-                timeout: 1000 * 10,
+                timeout: 1000 * 30,
                 interval: null,
             }
         };
@@ -171,6 +174,7 @@ class EVMValidator {
     }
 
     intervalSet(obj) {
+        global.monitor.touch(obj);
         if (obj.interval) return;
         obj.interval = setInterval(obj.handler.bind(this), obj.timeout);
     }
@@ -195,10 +199,7 @@ class EVMValidator {
         this.intervalClear(this.intervals.getLockRelay);
 
         try {
-            let response = await api.orbit.get(`/bridge/relay`, {
-                vault_chain: this.govInfo.chain.replace("_LAYER_1", ""),
-                origin_chain: this.chainName,
-            });
+            let response = await relay.getRelays(this.govInfo.chain.replace("_LAYER_1", ""), this.chainName);
 
             if (response.status !== "success") {
                 logger.evm.error(`relay api error: ${response}`);
@@ -214,8 +215,14 @@ class EVMValidator {
             logger.evm.info(`Relay list ${info.length === 0 ? 'is empty.' : 'length: ' + info.length.toString()}`, this.loggerOpt);
 
             for (let result of info) {
+                global.monitor.touch(this.intervals.getLockRelay);
+              try {
                 // 진짜 있는 tx인지 가장 먼저 확인
-                const originTxhash = result.origin_thash;
+                const originTxhash = normalizeHash32(result && result.origin_thash);
+                if (!originTxhash) {
+                    logger.evm.error(`Invalid origin_thash: ${result && result.origin_thash}`, this.loggerOpt);
+                    continue;
+                }
                 const functionSig = (this.govInfo.chain === this.chainName) ? "Deposit" : "SwapRequest";
                 const nodes = await this.rpcAggregator.getNodes();
 
@@ -224,6 +231,7 @@ class EVMValidator {
 
                 let nodeDatas = [];
                 for(let node of nodes){
+                    if(!this.rpcAggregator.isUsable(node)) continue;
                     let receiptValues = await bridgeUtils.checkTransaction(node, originTxhash, functionSig);
                     if(receiptValues) {
                         nodeDatas.push(receiptValues);
@@ -268,6 +276,9 @@ class EVMValidator {
                 }
                 
                 await this.validateRelayedData(data);
+              } catch (e) {
+                logger.evm.error(`lock-relay item error: ${e && e.message ? e.message : e}`, this.loggerOpt);
+              }
             }
         } catch (e) {
             logger.evm.error('lock-relay api call error: ' + e.message, this.loggerOpt);
@@ -297,6 +308,7 @@ class EVMValidator {
         let requireCnt = parseInt(nodes.length/2) + 1;
         let cnt = 0;
         for(let node of nodes) {
+            if(!this.l1RpcAggregator.isUsable(node)) continue;
             if(await this.checkL1Finality(transactionsHash, response.batch, node, sendSequencesTxHash, verifyBatchTxHash)) {
                 cnt++;
             }
@@ -358,6 +370,14 @@ class EVMValidator {
             logger.evm.error('No Transaction Receipt.', loggerOpt);
             return;
         }
+        if (receipt.status === false || receipt.status === '0x0' || receipt.status === 0) {
+            logger.evm.error('Reverted Transaction.', loggerOpt);
+            return;
+        }
+        if (!receipt.transactionHash || receipt.transactionHash.toLowerCase() !== tx.toLowerCase()) {
+            logger.evm.error('Receipt hash mismatch.', loggerOpt);
+            return;
+        }
         global.monitor.setBlockNumber(this.chainName + '_MAINNET', receipt.blockNumber);
 
         let events = await this.parseLogs(mainnet.contract, [...receipt.logs], functionSig).catch(e => {});
@@ -366,17 +386,24 @@ class EVMValidator {
             return;
         }
 
-        let params = {};
+        let params;
+        let matched = 0;
         for(let event of events){
             if(event.address.toLowerCase() !== mainnet.address.toLowerCase()) continue;
             if(event.transactionHash.toLowerCase() !== tx.toLowerCase()) continue;
             if(parseInt(event.returnValues.depositId) !== parseInt(depositId)) continue;
 
-            params = event.returnValues;
+            params = {...event.returnValues};
+            matched++;
         }
         if(!params || Object.keys(params).length === 0) return;
+        if(matched !== 1) {
+            logger.evm.error(`Ambiguous event for depositId ${depositId}: ${matched}`, loggerOpt);
+            return;
+        }
 
         params.receiptBlock = receipt.blockNumber;
+        params.receiptBlockHash = receipt.blockHash;
         params.eqCnt = 1;
 
         let currentBlock = await mainnet.web3.eth.getBlock("latest").catch(e => {
@@ -389,7 +416,19 @@ class EVMValidator {
             logger.evm.error(`getBlock(${receipt.blockNumber}) execute error: ` + e.message, loggerOpt);
         });
         if(!txBlock || !txBlock.timestamp) return;
+        if(!txBlock.hash || !receipt.blockHash || txBlock.hash.toLowerCase() !== receipt.blockHash.toLowerCase()) {
+            logger.evm.error(`Receipt block is not canonical: ${receipt.blockNumber}`, loggerOpt);
+            return;
+        }
         params.txTimestamp = txBlock.timestamp;
+
+        if(this.chainName === "ETH") {
+            let finalizedBlock = await mainnet.web3.eth.getBlock("finalized").catch(e => {
+                logger.evm.error('getBlock("finalized") execute error: ' + e.message, loggerOpt);
+            });
+            if(!finalizedBlock || !finalizedBlock.number) return;
+            params.finalizedBlock = finalizedBlock.number;
+        }
 
         return params;
     }
@@ -410,10 +449,18 @@ class EVMValidator {
             return;
         }
 
+        const originTxhash = normalizeHash32(data.bytes32s && data.bytes32s[1]);
+        if(!originTxhash || !isDecimalString(data.uints && data.uints[2])){
+            logger.evm.error(`Invalid relay data. ${JSON.stringify(data.bytes32s)}, ${JSON.stringify(data.uints)}`, loggerOpt);
+            return;
+        }
+        data.bytes32s[1] = originTxhash;
+
         let functionSig = (govInfo.chain === chainName) ? "Deposit" : "SwapRequest";
 
         let res = [];
         for(let node of nodes){
+            if(!this.rpcAggregator.isUsable(node)) continue;
             let target = await this.getParams(node, functionSig, data.bytes32s[1], data.uints[2]);
             if(!target || !target.toChain || !target.fromAddr || !target.toAddr || !target.token || !target.amount || !target.decimal || !target.depositId || !target.receiptBlock || !target.currentBlock){
                 logger.evm.error("Invalid Transaction (event params)", loggerOpt);
@@ -439,6 +486,7 @@ class EVMValidator {
                     && res[i].depositId === res[j].depositId
                     && res[i].data === res[j].data
                     && res[i].receiptBlock === res[j].receiptBlock
+                    && String(res[i].receiptBlockHash).toLowerCase() === String(res[j].receiptBlockHash).toLowerCase()
                     && res[i].txTimestamp === res[j].txTimestamp
                 ) {
                     res[i].eqCnt = res[i].eqCnt + 1;
@@ -465,15 +513,21 @@ class EVMValidator {
 
         // Check deposit block confirmed
         const confirmCount = config.system[`${this.chainLower}ConfirmCount`] || 24;
-        let isConfirmed = parseInt(params.currentBlock.number) - parseInt(params.receiptBlock) >= confirmCount;
+        let confirmedCnt = 0;
+        for(let target of res){
+            if(target.eqCnt !== maxCnt) continue;
 
-        if(chainName === "ETH"){
-            let latestFinalizedBlock = (await nodes[0].web3.eth.getBlock("finalized")).number;
-            isConfirmed = parseInt(params.receiptBlock) <= latestFinalizedBlock;
+            if(chainName === "ETH"){
+                if(parseInt(target.receiptBlock) <= parseInt(target.finalizedBlock)) confirmedCnt++;
+            }
+            else if(parseInt(target.currentBlock.number) - parseInt(target.receiptBlock) >= confirmCount){
+                confirmedCnt++;
+            }
         }
 
+        let isConfirmed = confirmedCnt >= requireCnt;
         if(!isConfirmed){
-            logger.evm.error(`depositId(${data.uints[2]}) is invalid. isConfirmed: ${isConfirmed}`, loggerOpt);
+            logger.evm.error(`depositId(${data.uints[2]}) is invalid. isConfirmed: ${isConfirmed} (${confirmedCnt}/${requireCnt})`, loggerOpt);
             return;
         }
 
@@ -481,7 +535,12 @@ class EVMValidator {
         params.uints = [params.amount, params.decimal, params.depositId];
         params.bytes32s = [govInfo.id, data.bytes32s[1]];
 
-        const toInstance = instances[params.toChain.toLowerCase()];
+        if(!isHexBytes(params.fromAddr, 20) || !isHexBytes(params.toAddr) || !isHexBytes(params.token) || !isHexBytes(params.data)){
+            logger.evm.error(`Invalid event encoding: ${data.bytes32s[1]}`, loggerOpt);
+            return;
+        }
+
+        const toInstance = getChainInstance(params.toChain);
         if(!toInstance){
             logger.evm.error(`${params.toChain} instance is not exist`, loggerOpt);
             return;
@@ -490,6 +549,8 @@ class EVMValidator {
     }
     
     async validateSwap(_, params){
+        if(isChainClosed(params)) return;
+
         const validator = {address: this.account.address, pk: this.account.pk};
 
         const chainName = this.chainName;
@@ -503,6 +564,11 @@ class EVMValidator {
 
         if(!this.isValidAddress(params.toAddr)){
             logger.evm.error(`Invalid toAddr. ${params.toAddr}`, loggerOpt);
+            return;
+        }
+
+        if(!isSwapDataAllowed(params.data)){
+            logger.evm.error(`Invalid data. ${params.data}`, loggerOpt);
             return;
         }
 
@@ -564,7 +630,7 @@ class EVMValidator {
     }
 
     isValidAddress(toAddr) {
-        return toAddr.slice(0,2) === "0x" && toAddr.length === 42;
+        return isHexBytes(toAddr, 20);
     }
 
     ///////////////////////////////////////////////////////////////
@@ -663,7 +729,11 @@ class EVMValidator {
         txData.gasLimit = mainnet.web3.utils.toHex(gasLimit);
 
         let web3GasPrice = await mainnet.web3.eth.getGasPrice().catch(e => {return;});
-        if(web3GasPrice) gasPrice = parseInt(web3GasPrice) > parseInt(gasPrice) ? web3GasPrice : gasPrice;
+        if(web3GasPrice === undefined || web3GasPrice === null || isNaN(parseInt(web3GasPrice)) || parseInt(web3GasPrice) < 0) return "GetGasPrice Error";
+        if(isNaN(parseInt(gasPrice)) || parseInt(gasPrice) < 0) return "Invalid GasPrice";
+        const maxGasPrice = parseInt(web3GasPrice) > 0 ? parseInt(web3GasPrice) * MAX_GAS_PRICE_MULTIPLIER : MAX_GAS_PRICE_ZERO_FEE_CHAIN;
+        if(parseInt(gasPrice) > maxGasPrice) return `GasPrice Too High (network: ${web3GasPrice}, max: ${maxGasPrice})`;
+        gasPrice = parseInt(web3GasPrice) > parseInt(gasPrice) ? web3GasPrice : gasPrice;
         gasPrice = parseInt(gasPrice * 1.2);
         txData.gasPrice = mainnet.web3.utils.toHex(gasPrice);
 
@@ -671,8 +741,11 @@ class EVMValidator {
         if(nonce === undefined || isNaN(parseInt(nonce))) return "GetNonce Error"
         txData.nonce = mainnet.web3.utils.toHex(nonce);
 
-        if(info.CHAIN_ID) txData.chainId = info.CHAIN_ID;
-        if(parseInt(chainId) !== 0) txData.chainId = chainId;
+        let nodeChainId = await mainnet.web3.eth.getChainId().catch(e => {return;});
+        if(nodeChainId === undefined || isNaN(parseInt(nodeChainId))) return "GetChainId Error";
+        if(info.CHAIN_ID && parseInt(info.CHAIN_ID) !== parseInt(nodeChainId)) return `ChainId Mismatch (config: ${parseInt(info.CHAIN_ID)}, node: ${nodeChainId})`;
+        if(parseInt(chainId) !== 0 && parseInt(chainId) !== parseInt(nodeChainId)) return `ChainId Mismatch (request: ${chainId}, node: ${nodeChainId})`;
+        txData.chainId = parseInt(nodeChainId);
 
         let signedTx = await mainnet.web3.eth.accounts.signTransaction(txData, "0x"+validator.pk.toString('hex'));
         let tx = await mainnet.web3.eth.sendSignedTransaction(signedTx.rawTransaction).catch(e => {

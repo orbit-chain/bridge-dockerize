@@ -4,6 +4,7 @@ const config = require(ROOT + '/config');
 
 const Britto = require(ROOT + '/lib/britto');
 const api = require(ROOT + '/lib/api');
+const relay = require(ROOT + '/lib/relay');
 const RPCAggregator = require(ROOT + '/lib/rpcAggregator');
 const BridgeUtils = require(ROOT + '/lib/bridgeutils');
 const bridgeUtils = new BridgeUtils();
@@ -15,6 +16,7 @@ const UINT64_MAX = "18446744073709551616";
 const NumberFormat = /^[0-9]+$/;
 
 const { Cell, Slice } = require("ton");
+const { isHexBytes, normalizeHash32, isSwapDataAllowed, getChainInstance, isChainClosed } = require(ROOT + '/lib/validation');
 
 class TONLayer1Validator {
     static makeSigs(validator, signature) {
@@ -121,7 +123,7 @@ class TONLayer1Validator {
         this.intervals = {
             getLockRelay: {
                 handler: this.getLockRelay.bind(this),
-                timeout: 1000 * 10,
+                timeout: 1000 * 30,
                 interval: null,
             },
             getTagRelay: {
@@ -172,6 +174,7 @@ class TONLayer1Validator {
     }
 
     intervalSet(obj) {
+        global.monitor.touch(obj);
         if (obj.interval) return;
         obj.interval = setInterval(obj.handler.bind(this), obj.timeout);
     }
@@ -196,10 +199,7 @@ class TONLayer1Validator {
         this.intervalClear(this.intervals.getLockRelay);
 
         try {
-            let response = await api.orbit.get(`/bridge/relay`, {
-                vault_chain: this.govInfo.chain.replace("_LAYER_1",""),
-                origin_chain: this.chainName.replace("_LAYER_1","")
-            });
+            let response = await relay.getRelays(this.govInfo.chain.replace("_LAYER_1",""), this.chainName.replace("_LAYER_1",""));
 
             if (response.status !== "success") {
                 logger.ton_layer_1.error(`lock-relay api error: ${response}`);
@@ -214,11 +214,19 @@ class TONLayer1Validator {
             logger.ton_layer_1.info(`LockRelay list ${info.length === 0 ? 'is empty.' : 'length: ' + info.length.toString()}`);
 
             for (let result of info) {
+                global.monitor.touch(this.intervals.getLockRelay);
+              try {
                 const ton = await this.getTonApi();
                 const govInfo = this.govInfo;
 
-                let txHash = result.origin_thash;
-                txHash = Buffer.from(txHash.replace("0x",""), 'hex').toString('base64');
+                const originTxhash = normalizeHash32(result && result.origin_thash);
+                if(!originTxhash || typeof result.data !== "string" || !NumberFormat.test(result.data)){
+                    logger.ton_layer_1.error(`Invalid relay data: ${result && result.origin_thash}, ${result && result.data}`);
+                    continue;
+                }
+                result.origin_thash = originTxhash;
+
+                let txHash = Buffer.from(originTxhash.slice(2), 'hex').toString('base64');
                 let lt = result.data;
 
                 // tx가 있는지 최소한의 체크
@@ -229,6 +237,9 @@ class TONLayer1Validator {
                 }
 
                 await this.validateRelayedData(result);
+              } catch (e) {
+                logger.ton_layer_1.error(`lock-relay item error: ${e && e.message ? e.message : e}`);
+              }
             }
         } catch (e) {
             logger.ton_layer_1.error(`lock-relay api error: ${e.message}`);
@@ -252,11 +263,15 @@ class TONLayer1Validator {
         }
 
         let vault = govInfo.address;
-        let txHash = data.origin_thash;
-        txHash = Buffer.from(txHash.replace("0x",""), 'hex').toString('base64');
+        let txHash = normalizeHash32(data.origin_thash);
+        if(!txHash){
+            logger.ton_layer_1.error(`Invalid transaction hash: ${data.origin_thash}`);
+            return;
+        }
+        txHash = Buffer.from(txHash.slice(2), 'hex').toString('base64');
 
         let lt = data.data;;
-        if(lt.dcomp(UINT64_MAX) !== -1){
+        if(typeof lt !== "string" || !NumberFormat.test(lt) || lt.dcomp(UINT64_MAX) !== -1){
             logger.ton_layer_1.error(`Invalid logical time: ${lt}`);
             return;
         }
@@ -681,7 +696,12 @@ class TONLayer1Validator {
             data: ctx.transfortData
         };
 
-        const toInstance = instances[params.toChain.toLowerCase()];
+        if(typeof params.toChain !== "string" || !isHexBytes(params.fromAddr, 32) || !isHexBytes(params.toAddr) || !isHexBytes(params.token) || !isHexBytes(params.data)){
+            logger.ton_layer_1.error(`Invalid swap encoding: ${result.origin_thash}`);
+            return;
+        }
+
+        const toInstance = getChainInstance(params.toChain);
         if(!toInstance) {
             logger.ton_layer_1.error(`${params.toChain} instance is not exist`);
             return;
@@ -690,6 +710,8 @@ class TONLayer1Validator {
     }
 
     async validateSwap(_, params){
+        if(isChainClosed(params)) return;
+
         const validator = {address: this.account.address, pk: this.account.pk};
 
         const chainIds = this.chainIds;
@@ -705,6 +727,11 @@ class TONLayer1Validator {
 
         if(!this.isValidAddress(params.toAddr)){
             logger.ton_layer_1.error(`Invalid toAddr. ${params.toAddr}`);
+            return;
+        }
+
+        if(!isSwapDataAllowed(params.data)){
+            logger.ton_layer_1.error(`Invalid data. ${params.data}`);
             return;
         }
 
@@ -793,11 +820,11 @@ class TONLayer1Validator {
     }
 
     isValidAddress(toAddr) {
-        return toAddr.slice(0,2) === "0x" && toAddr.length == 66;
+        return isHexBytes(toAddr, 32);
     }
 
     isValidData(data) {
-        return Buffer.from(data.replace("0x",""),'hex').length < 124;
+        return isHexBytes(data) && Buffer.from(data.replace("0x",""),'hex').length < 124;
     }
 
     async getTagRelay() {
@@ -821,6 +848,8 @@ class TONLayer1Validator {
             logger.ton_layer_1.info(`TagRelay list ${info.length === 0 ? 'is empty.' : 'length: ' + info.length.toString()}`);
 
             for (let result of info) {
+                global.monitor.touch(this.intervals.getTagRelay);
+              try {
                 let data = {
                     toChain: result.to_chain,
                     toAddr: result.to_address,
@@ -838,6 +867,9 @@ class TONLayer1Validator {
                 }
 
                 await this.validateTagRequest(data);
+              } catch (e) {
+                logger.ton_layer_1.error(`tag-relay item error: ${e && e.message ? e.message : e}`);
+              }
             }
         } catch (e) {
             logger.ton_layer_1.error(`tag-relay api error: ${e.message}`);
@@ -862,12 +894,17 @@ class TONLayer1Validator {
             return;
         }
 
-        if(!instances[toChain.toLowerCase()] || !instances[toChain.toLowerCase()].isValidAddress(toAddress)){
+        const toInstance = getChainInstance(toChain);
+        if(!toInstance || !toInstance.isValidAddress(toAddress)){
             logger.ton_layer_1.error(`Invalid toAddress ( ${toChain}, ${toAddress} )`);
             return;
         }
 
         let transfortData = data.data || '0x';
+        if(!isHexBytes(transfortData)){
+            logger.ton_layer_1.error(`Invalid data ( ${toChain}, ${transfortData} )`);
+            return;
+        }
 
         async function getVersionCount(node) {
             return {
