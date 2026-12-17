@@ -59,16 +59,17 @@ chainList.forEach(key => {
     instances[key] = instance;
 });
 
-const gov = require(`${ROOT}/src/gov`);
-instances["gov"] = new gov();
-
 const express = require('express');
 const app = express();
 const PORT = process.env.PORT || 8984;
 
 const indexRouter = require("./routes/index");
 app.use('/', indexRouter);
-app.use("/v1/gov", require("./routes/v1/gov").setGovInstance(instances["gov"]));
+if (process.env.GOV_API_ENABLED === "true") {
+    const gov = require(`${ROOT}/src/gov`);
+    instances["gov"] = new gov();
+    app.use("/v1/gov", require("./routes/v1/gov").setGovInstance(instances["gov"]));
+}
 
 app.listen(PORT, () => {
     logger.info('Listening on port ' + PORT);

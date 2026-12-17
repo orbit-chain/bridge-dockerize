@@ -5,12 +5,11 @@ services:
       file: ../docker-compose.common.yml
       service: app
     ports:
-      - 17197:8984
+      - "127.0.0.1:17197:8984"
     networks:
       - br-metadiumvalidator
-    build:
-      args:
-        ENV_FILE: composes/metadium/.env
+    volumes:
+      - ./.env:/.env:ro
     environment:
       PROFILE: prod
       CHAIN: metadium

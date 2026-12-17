@@ -5,12 +5,11 @@ services:
       file: ../docker-compose.common.yml
       service: app
     ports:
-      - 18989:8984
+      - "127.0.0.1:18989:8984"
     networks:
       - br-ethvalidator
-    build:
-      args:
-        ENV_FILE: composes/faireth/.env
+    volumes:
+      - ./.env:/.env:ro
     environment:
       PROFILE: prod
       CHAIN: faireth

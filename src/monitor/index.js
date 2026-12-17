@@ -1,19 +1,11 @@
 const { VALIDATOR_MONITOR } = require(`${ROOT}/config/${process.env.PROFILE}/endpoints.js`);
-const request = require('request');
+const http = require(ROOT + '/lib/http');
+
+const LOOP_STALL_LIMIT = 30 * 60 * 1000;
 
 function ozysReport(url, body) {
-    return new Promise((resolve, reject) => {
-        const options = {
-            method: 'POST',
-            json: true,
-            body,
-        }
-        request(url, options, (err, res) => {
-            if (err) {
-                return reject(err);
-            }
-            resolve(res.body);
-        })
+    return http.json(url, { json: body, timeout: 30 * 1000 }).catch(e => {
+        logger.error(`monitor report failed: ${e && e.message ? e.message : e}`);
     });
 }
 
@@ -26,6 +18,7 @@ class Monitor {
         this.nodeConnect = {};
         this.blockNumber = {};
         this.ibc = {};
+        this.loops = new Map();
 
         this.lastBlockTime = parseInt(Date.now() / 1000);
         this.connectionHandler();
@@ -45,8 +38,15 @@ class Monitor {
     connectionHandler() {
         setTimeout(this.connectionHandler.bind(this), 1000 * 60);
 
-        const now = parseInt(Date.now() / 1000);
-        if(this.lastBlockTime + 60 * 10 < now) process.exit(1);
+        const limit = Date.now() - LOOP_STALL_LIMIT;
+        for (const at of this.loops.values()) {
+            if (at < limit) process.exit(1);
+        }
+    }
+
+    touch(loop) {
+        this.loops.set(loop, Date.now());
+        this.setBlockTime();
     }
 
     static getChainFullName(chain) {

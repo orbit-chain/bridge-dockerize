@@ -2,51 +2,47 @@ const express = require("express");
 const router = express.Router();
 let govInstance;
 
+const LOOPBACK = /^(127\.|::1$|::ffff:127\.)/;
+
+router.use(function (req, res, next) {
+    if (LOOPBACK.test(req.socket.remoteAddress || '')) {
+        return res.status(403).json({ errm: "Forbidden", data: "Loopback originated request" });
+    }
+
+    const fetchSite = req.headers["sec-fetch-site"];
+    if (req.headers.origin || (fetchSite && fetchSite !== "none" && fetchSite !== "same-origin")) {
+        return res.status(403).json({ errm: "Forbidden", data: "Browser originated request" });
+    }
+
+    next();
+});
+
+function handle(fn, raw) {
+    return async function (req, res) {
+        try {
+            const result = await fn(req.params);
+            return raw ? res.send(result) : res.json(result);
+        } catch (e) {
+            logger.gov.error(`gov api error: ${req.path}, ${e && e.message ? e.message : e}`);
+            return res.status(500).json({ errm: "Internal Error", data: "Request failed" });
+        }
+    };
+}
+
 //  http://host/v1/gov/
 router.get("/", function (req, res, next) {
     res.send("gov");
 });
 
-router.get("/getAddress/:chain", async function (req, res, next) {
-    const chain = req.body && req.body.chain || req.params && req.params.chain;
-    return res.json(await govInstance.getAddress(chain));
-})
+router.get("/getAddress/:chain", handle(p => govInstance.getAddress(p.chain)));
 
-router.get("/getTransaction/:chain/:transactionId", async function (req, res, next) {
-    const chain = req.body && req.body.chain || req.params && req.params.chain;
-    const tid = req.body && req.body.transactionId || req.params && req.params.transactionId;
-    return res.json(await govInstance.getTransaction(chain, tid));
-})
+router.get("/getTransaction/:chain/:transactionId", handle(p => govInstance.getTransaction(p.chain, p.transactionId)));
 
-router.get("/confirm/:chain/:transactionId/:gasPrice/:chainId", async function (req, res, next) {
-    const chain = req.body && req.body.chain || req.params && req.params.chain;
-    const tid = req.body && req.body.transactionId || req.params && req.params.transactionId;
-    const gasPrice = req.body && req.body.gasPrice || req.params && req.params.gasPrice;
-    const chainId = req.body && req.body.chainId || req.params && req.params.chainId;
-    return res.json(await govInstance.confirmTransaction(chain, tid, gasPrice, chainId));
-})
+router.get("/confirm/:chain/:transactionId/:gasPrice/:chainId", handle(p => govInstance.confirmTransaction(p.chain, p.transactionId, p.gasPrice, p.chainId)));
 
-router.get("/confirmRange/:chain/:start/:end/:gasPrice/:chainId", async function (req, res, next) {
-    const chain = req.body && req.body.chain || req.params && req.params.chain;
-    const start = req.body && req.body.start || req.params && req.params.start;
-    const end = req.body && req.body.end || req.params && req.params.end;
-    const gasPrice = req.body && req.body.gasPrice || req.params && req.params.gasPrice;
-    const chainId = req.body && req.body.chainId || req.params && req.params.chainId;
-    return res.send(await govInstance.confirmTransactionByRange(chain, start, end, gasPrice, chainId));
-})
+router.get("/confirmRange/:chain/:start/:end/:gasPrice/:chainId", handle(p => govInstance.confirmTransactionByRange(p.chain, p.start, p.end, p.gasPrice, p.chainId), true));
 
-router.get("/validate/:sigHash", async function (req, res, next) {
-    const sigHash = req.body && req.body.sigHash || req.params && req.params.sigHash;
-    return res.json(await govInstance.validateSigHash(sigHash));
-});
-
-// deprecated
-/*
-router.get("/validateEd25519/:sigHash", async function (req, res, next) {
-    const sigHash = req.body && req.body.sigHash || req.params && req.params.sigHash;
-    return res.json(await govInstance.validateEd25519SigHash(sigHash));
-});
-*/
+router.get("/validate/:sigHash", handle(p => govInstance.validateSigHash(p.sigHash)));
 
 function setGovInstance(instance) {
     govInstance = instance;

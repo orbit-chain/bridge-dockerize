@@ -5,7 +5,6 @@ module.exports = {
         "eth",
         "klaytn",
         "matic",
-        "eth",
         "ton_layer_1",
         "silicon",
     ],

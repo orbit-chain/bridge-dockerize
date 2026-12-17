@@ -16,8 +16,6 @@ RUN npm install -g pm2
 COPY --from=builder workspace/node_modules node_modules
 RUN apk --no-cache add curl
 
-ARG ENV_FILE
-COPY $ENV_FILE .env
 COPY abi abi
 COPY config config
 COPY lib lib

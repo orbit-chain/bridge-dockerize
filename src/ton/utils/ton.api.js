@@ -1,8 +1,10 @@
 const TonWeb = require("tonweb");
-const TonWebV3 = require("tonweb");
+const TonWebV3 = require("tonweb-latest");
 const HttpProviderV3 = require(`${ROOT}/lib/ton.indexer`).default;
+const HttpProviderV2 = require(`${ROOT}/lib/ton.provider`);
+const http = require(`${ROOT}/lib/http`);
+http.harden(require(require.resolve("axios", { paths: [require.resolve("ton")] })));
 TonWebV3.HttpProvider = HttpProviderV3;
-const request = require("request-promise");
 
 const nacl = TonWeb.utils.nacl;
 const DEFAULT_WALLET_VERSION = "v3R2";
@@ -42,7 +44,7 @@ class TonAPI {
         return {
             endpoint,
             apiKey,
-            tonWeb: new TonWeb(new TonWeb.HttpProvider(endpoint, {apiKey})),
+            tonWeb: new TonWeb(new HttpProviderV2(endpoint, {apiKey})),
             ton: new TonClient({endpoint, apiKey}),
         }
     }
@@ -67,12 +69,12 @@ class TonAPI {
         if (!process.env.QUICKNODE_API_KEY) {
             throw "QUICK_NODE_API_KEY is missing";
         }
-        const endpoint = `${process.env.QUICKNODE_ENDPOINT_NAME}.ton-mainnet.quiknode.pro/${process.env.QUICKNODE_API_KEY}/jsonRPC`;
+        const endpoint = `https://${process.env.QUICKNODE_ENDPOINT_NAME.replace("https://", "")}.ton-mainnet.quiknode.pro/${process.env.QUICKNODE_API_KEY}/jsonRPC`;
         let apiKey;
         return {
             endpoint,
             apiKey,
-            tonWeb: new TonWeb(new TonWeb.HttpProvider(endpoint, {apiKey})),
+            tonWeb: new TonWeb(new HttpProviderV2(endpoint, {apiKey})),
             ton: new TonClient({endpoint, apiKey}),
         }
     }
@@ -86,7 +88,7 @@ class TonAPI {
         return {
             endpoint,
             apiKey,
-            tonWeb: new TonWeb(new TonWeb.HttpProvider(endpoint, {apiKey})),
+            tonWeb: new TonWeb(new HttpProviderV2(endpoint, {apiKey})),
             ton: new TonClient({endpoint, apiKey}),
         }
     }
@@ -113,7 +115,7 @@ class TonAPI {
         return {
             endpoint,
             apiKey,
-            tonWeb: new TonWeb(new TonWeb.HttpProvider(endpoint, {apiKey})),
+            tonWeb: new TonWeb(new HttpProviderV2(endpoint, {apiKey})),
             ton: new TonClient({endpoint, apiKey}),
         }
     }
@@ -193,6 +195,13 @@ class TonAPI {
             tx = res[0];
         } catch(e) {}
 
+        if(!tx || !tx.transaction_id) return;
+        const wanted = toHashHex(hash);
+        if(!wanted || toHashHex(tx.transaction_id.hash) !== wanted || String(tx.transaction_id.lt) !== String(lt)) {
+            logger.ton.error(`getTransaction mismatch: requested ${hash}:${lt}, got ${tx.transaction_id.hash}:${tx.transaction_id.lt}`);
+            return;
+        }
+
         return tx;
     }
 
@@ -206,13 +215,12 @@ class TonAPI {
     async getTransactionBlock(address, lt) {
         if (this.version === 2) {
             let lookupHost = `${this.rpc.replace("/jsonRPC","")}/lookupBlock?workchain=-1&shard=${HttpProviderV3.SHARD_ID_ALL}&lt=${lt}`
-            let res = await request.get(lookupHost).catch(e => {});
+            let res = await http.json(lookupHost).catch(e => {});
             if(!res) {
                 logger.ton_layer_1.error("lookupBlock error.");
                 return;
             }
 
-            res = JSON.parse(res);
             if(!res.ok || !res.result || !res.result.seqno) {
                 logger.ton_layer_1.error("lookupBlock parsing error.");
                 return;
@@ -391,3 +399,11 @@ class TonAPI {
 }
 
 module.exports = TonAPI;
+
+function toHashHex(value) {
+    if (typeof value !== 'string') return;
+    if (/^(0x)?[0-9a-fA-F]{64}$/.test(value)) return value.replace(/^0x/, '').toLowerCase();
+    const buf = Buffer.from(value.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+    if (buf.length !== 32) return;
+    return buf.toString('hex');
+}

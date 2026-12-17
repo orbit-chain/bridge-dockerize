@@ -5,6 +5,7 @@ const config = require(ROOT + '/config');
 const Britto = require(ROOT + '/lib/britto');
 const txSender = require(ROOT + '/lib/txsender');
 const api = require(ROOT + '/lib/api');
+const relay = require(ROOT + '/lib/relay');
 
 const BridgeUtils = require(ROOT + '/lib/bridgeutils');
 const bridgeUtils = new BridgeUtils();
@@ -17,6 +18,7 @@ const FIX_GAS = 99999999;
 const UINT64_MAX = "18446744073709551616";
 
 const { Cell, Slice } = require("ton");
+const { isHexBytes, normalizeHash32, isSwapDataAllowed, getChainInstance, isChainClosed } = require(ROOT + '/lib/validation');
 
 class TONValidator {
     static makeSigs(validator, signature) {
@@ -69,7 +71,7 @@ class TONValidator {
         this.intervals = {
             getLockRelay: {
                 handler: this.getLockRelay.bind(this),
-                timeout: 1000 * 10,
+                timeout: 1000 * 30,
                 interval: null,
             },
         };
@@ -138,6 +140,7 @@ class TONValidator {
     }
 
     intervalSet(obj) {
+        global.monitor.touch(obj);
         if (obj.interval) return;
         obj.interval = setInterval(obj.handler.bind(this), obj.timeout);
     }
@@ -162,10 +165,7 @@ class TONValidator {
         this.intervalClear(this.intervals.getLockRelay);
 
         try {
-            let response = await api.orbit.get(`/bridge/relay`, {
-                vault_chain: this.govInfo.chain,
-                origin_chain: this.chainName
-            });
+            let response = await relay.getRelays(this.govInfo.chain, this.chainName);
 
             if (response.status !== "success") {
                 logger.ton.error(`lock-relay api error: ${response}`);
@@ -181,13 +181,22 @@ class TONValidator {
             logger.ton.info(`LockRelay list ${info.length === 0 ? 'is empty.' : 'length: ' + info.length.toString()}`);
 
             for (let result of info) {
+                global.monitor.touch(this.intervals.getLockRelay);
+              try {
                 const tonMinter = this.tonMinter;
                 const ton = await this.getTonApi();
 
-                let txHash = result.origin_thash;
-                txHash = Buffer.from(txHash.replace("0x",""), 'hex').toString('base64');
                 let lt = result.data;
                 if(!lt) continue;
+
+                const originTxhash = normalizeHash32(result.origin_thash);
+                if(!originTxhash || typeof lt !== "string" || !/^[0-9]+$/.test(lt)){
+                    logger.ton.error(`Invalid relay data: ${result.origin_thash}, ${lt}`);
+                    continue;
+                }
+                result.origin_thash = originTxhash;
+
+                let txHash = Buffer.from(originTxhash.slice(2), 'hex').toString('base64');
 
                 let tx = await ton.getTransaction(tonMinter, txHash, lt);
                 if(!tx){
@@ -196,6 +205,9 @@ class TONValidator {
                 }
 
                 await this.validateRelayedData(result);
+              } catch (e) {
+                logger.ton.error(`lock-relay item error: ${e && e.message ? e.message : e}`);
+              }
             }
         } catch (e) {
             logger.ton.error(`lock-relay api error: ${e.message}`);
@@ -212,11 +224,15 @@ class TONValidator {
         const govInfo = this.govInfo;
         const REQUEST_SWAP = this.requestSwapABI;
 
-        let txHash = data.origin_thash;
-        txHash = Buffer.from(txHash.replace("0x",""), 'hex').toString('base64');
+        let txHash = normalizeHash32(data.origin_thash);
+        if(!txHash){
+            logger.ton.error(`Invalid transaction hash: ${data.origin_thash}`);
+            return;
+        }
+        txHash = Buffer.from(txHash.slice(2), 'hex').toString('base64');
 
         let lt = data.data;
-        if(lt.dcomp(UINT64_MAX) !== -1){
+        if(typeof lt !== "string" || !/^[0-9]+$/.test(lt) || lt.dcomp(UINT64_MAX) !== -1){
             logger.ton.error(`Invalid logical time: ${lt}`);
             return;
         }
@@ -362,6 +378,7 @@ class TONValidator {
             fromAddr,
             toChain,
             lt,
+            eqCnt: 1,
         }
     }
 
@@ -392,6 +409,7 @@ class TONValidator {
                     && res[i].token === res[j].token
                     && res[i].decimal === res[j].decimal
                     && res[i].depositId === res[j].depositId
+                    && String(res[i].lt) === String(res[j].lt)
                 ) {
                     res[i].eqCnt = res[i].eqCnt + 1;
                     res[j].eqCnt = res[j].eqCnt + 1;
@@ -420,15 +438,22 @@ class TONValidator {
             data: "0x"
         }
 
-        const toInstance = instances[params.toChain.toLowerCase()];
+        if(!isHexBytes(params.fromAddr, 32) || !isHexBytes(params.toAddr) || !isHexBytes(params.token)){
+            logger.ton.error(`Invalid swap encoding: ${obj.txhash}`);
+            return;
+        }
+
+        const toInstance = getChainInstance(params.toChain);
         if(!toInstance) {
-            logger.ton_layer_1.error(`${params.toChain} instance is not exist`);
+            logger.ton.error(`${params.toChain} instance is not exist`);
             return;
         }
         await toInstance.validateSwap(data, params);
     }
 
     async validateSwap(_, params){
+        if(isChainClosed(params)) return;
+
         const validator = {address: this.account.address, pk: this.account.pk};
 
         const chainIds = this.chainIds;
@@ -444,6 +469,11 @@ class TONValidator {
 
         if(!this.isValidAddress(params.toAddr)){
             logger.ton.error(`Invalid toAddr. ${params.toAddr}`);
+            return;
+        }
+
+        if(!isSwapDataAllowed(params.data)){
+            logger.ton.error(`Invalid data. ${params.data}`);
             return;
         }
 
@@ -523,7 +553,7 @@ class TONValidator {
     }
 
     isValidAddress(toAddr) {
-        return toAddr.slice(0,2) === "0x" && toAddr.length == 66;
+        return isHexBytes(toAddr, 32);
     }
 
     ///////////////////////////////////////////////////////////////

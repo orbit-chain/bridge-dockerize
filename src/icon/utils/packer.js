@@ -1,3 +1,5 @@
+const { toHexBuffer, assertBytes32Array } = require(ROOT + '/lib/validation');
+
 exports.packSwapData = function(data) {
     let result = [];
 
@@ -7,7 +9,7 @@ exports.packSwapData = function(data) {
     result.push({t: 'bytes', v: toHexBuffer(data.fromAddr)});
     result.push({t: 'bytes', v: toHexBuffer(data.toAddr)});
     result.push({t: 'bytes', v: toHexBuffer(data.token)});
-    result.push({t: 'bytes32[]', v: data.bytes32s});
+    result.push({t: 'bytes32[]', v: assertBytes32Array(data.bytes32s)});
     result.push({t: 'uint[]', v: data.uints});
     result.push({t: 'bytes', v: toHexBuffer(data.data)});
 
@@ -25,8 +27,4 @@ exports.packLimitationData = function(data) {
     result.push({t: 'uint[]', v: data.uints});
 
     return result;
-}
-
-function toHexBuffer(str) {
-    return Buffer.from(str.replace('0x', ""), 'hex');
 }
